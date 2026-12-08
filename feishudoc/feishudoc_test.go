@@ -18,12 +18,15 @@ type fakeFeishu struct {
 	t       *testing.T
 	spaceID string
 	// nodes 记录已建节点，parentOf 记录归属；created 计数用于幂等断言。
-	nodes     map[string]nodeItem
-	parentOf  map[string]string
-	created   int
-	blocks    []map[string]any
-	grants    []string // "type:member_id"
-	failGrant bool
+	nodes      map[string]nodeItem
+	parentOf   map[string]string
+	created    int
+	blocks     []map[string]any
+	grants     []string // "type:member_id"
+	failGrant  bool
+	failBlocks bool
+	echoPad    int // children 响应的回显 padding 字节数（验证不按 8KiB 截断）
+	trashed    []string
 }
 
 func newFakeFeishu(t *testing.T, spaces []spaceItem, rootNodes []nodeItem, ownerType int) *fakeFeishu {
@@ -71,6 +74,11 @@ func newFakeFeishu(t *testing.T, spaces []spaceItem, rootNodes []nodeItem, owner
 			f.add(body.ParentNodeToken, n)
 			b, _ := json.Marshal(map[string]any{"code": 0, "data": map[string]any{"node": n}})
 			_, _ = w.Write(b)
+		case r.URL.Path == "/open-apis/drive/v1/files/delete": // 不存在；DELETE 走下面的通用分支
+			f.t.Errorf("unreachable")
+		case strings.HasPrefix(r.URL.Path, "/open-apis/drive/v1/files/") && r.Method == http.MethodDelete:
+			f.trashed = append(f.trashed, r.URL.Path)
+			_, _ = w.Write([]byte(`{"code":0,"data":{}}`))
 		case strings.HasPrefix(r.URL.Path, "/open-apis/docx/v1/documents/") && strings.HasSuffix(r.URL.Path, "/children") && strings.Contains(r.URL.Path, "/blocks/") && r.Method == http.MethodPost:
 			// 路径形如 /documents/<doc>/blocks/<doc>/children（根块 id = 文档 id）。
 			parts := strings.Split(r.URL.Path, "/")
@@ -81,8 +89,16 @@ func newFakeFeishu(t *testing.T, spaces []spaceItem, rootNodes []nodeItem, owner
 				Children []map[string]any `json:"children"`
 			}
 			_ = json.NewDecoder(r.Body).Decode(&body)
+			if f.failBlocks {
+				_, _ = w.Write([]byte(`{"code":1770006,"msg":"schema mismatch"}`))
+				return
+			}
 			f.blocks = append(f.blocks, body.Children...)
-			_, _ = w.Write([]byte(`{"code":0,"data":{}}`))
+			resp := `{"code":0,"data":{}}`
+			if f.echoPad > 0 {
+				resp = `{"code":0,"data":{"pad":"` + strings.Repeat("x", f.echoPad) + `"}}`
+			}
+			_, _ = w.Write([]byte(resp))
 		case strings.HasPrefix(r.URL.Path, "/open-apis/drive/v1/permissions/"):
 			if f.failGrant {
 				_, _ = w.Write([]byte(`{"code":1063,"msg":"no perm"}`))
@@ -230,4 +246,36 @@ func fmtInt(n int) string {
 		n /= 10
 	}
 	return string(b[i:])
+}
+
+// TestPublishSurvivesLargeChildrenEcho：children 写入的响应回显整个 block
+// 内容，天然超过投递口径的 8KiB 截断——必须走全量读取，否则 code=0 的成功
+// 响应被判成解析失败（真实事故：报告正文写入三连败）。
+func TestPublishSurvivesLargeChildrenEcho(t *testing.T) {
+	f := newFakeFeishu(t, []spaceItem{{SpaceID: "spc1", Name: "库"}}, nil, 2)
+	f.echoPad = 10 << 10
+	cfg := map[string]any{"app_id": "cli_pad", "app_secret": "s", "wiki_space": "库"}
+	if _, err := Publish(context.Background(), cfg, "p", "t", "正文", ""); err != nil {
+		t.Fatalf("大回显不应导致失败: %v", err)
+	}
+	if len(f.blocks) == 0 {
+		t.Fatal("内容没有写入")
+	}
+	if len(f.trashed) != 0 {
+		t.Fatalf("成功发布不应回收文档: %v", f.trashed)
+	}
+}
+
+// TestPublishTrashesDocOnWriteFailure：写入失败时把刚建的 docx 打进回收站，
+// 宿主的退避重试才不会在知识库里堆重复文档。
+func TestPublishTrashesDocOnWriteFailure(t *testing.T) {
+	f := newFakeFeishu(t, []spaceItem{{SpaceID: "spc1", Name: "库"}}, nil, 2)
+	f.failBlocks = true
+	cfg := map[string]any{"app_id": "cli_trash", "app_secret": "s", "wiki_space": "库"}
+	if _, err := Publish(context.Background(), cfg, "p", "t", "正文", ""); err == nil {
+		t.Fatal("写入失败应报错")
+	}
+	if len(f.trashed) == 0 {
+		t.Fatal("失败后应回收刚建的文档")
+	}
 }

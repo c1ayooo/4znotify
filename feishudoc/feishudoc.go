@@ -46,16 +46,19 @@ func Publish(ctx context.Context, cfg map[string]any, project, title, markdown, 
 		return "", err
 	}
 	if err := c.writeBlocks(ctx, doc.ObjToken, markdownToBlocks(markdown)); err != nil {
+		c.trashDoc(ctx, doc.ObjToken) // 半成品不留给重试堆重复
 		return "", err
 	}
 	if collaborator == "" {
 		collaborator, err = notify.FeishuAppOwnerOpenID(ctx, c.AppID, c.AppSecret)
 		if err != nil {
+			c.trashDoc(ctx, doc.ObjToken)
 			return "", err
 		}
 	}
 	if collaborator != "" {
 		if err := grantEdit(ctx, c, node.NodeToken, doc.ObjToken, collaborator); err != nil {
+			c.trashDoc(ctx, doc.ObjToken)
 			return "", err
 		}
 	}
@@ -127,6 +130,10 @@ func docLink(c config, nodeToken string) string {
 // api 一次带 token 的 GET/POST。飞书把业务错误放在 HTTP 200 的 body 里
 // （code != 0），统一在这里翻译。
 func (c config) api(ctx context.Context, method, path string, query map[string]string, payload any, out any) error {
+	return c.apiWith(ctx, notify.DoJSON, method, path, query, payload, out)
+}
+
+func (c config) apiWith(ctx context.Context, do func(context.Context, string, string, map[string]string, any) ([]byte, error), method, path string, query map[string]string, payload any, out any) error {
 	full := notify.FeishuAPIBase + path
 	if len(query) > 0 {
 		q := url.Values{}
@@ -139,7 +146,7 @@ func (c config) api(ctx context.Context, method, path string, query map[string]s
 	if err != nil {
 		return err
 	}
-	raw, err := notify.DoJSON(ctx, method, full, map[string]string{"Authorization": "Bearer " + token}, payload)
+	raw, err := do(ctx, method, full, map[string]string{"Authorization": "Bearer " + token}, payload)
 	if err != nil {
 		return err
 	}
@@ -167,6 +174,13 @@ func (c config) get(ctx context.Context, path string, query map[string]string, o
 
 func (c config) post(ctx context.Context, path string, query map[string]string, payload, out any) error {
 	return c.api(ctx, "POST", path, query, payload, out)
+}
+
+// postFull 同 post，但不按投递口径截断响应。children 写入会把写入的 block
+// 原样回显，轻松超过 8KiB——截断的 JSON 解析到一半就断，明明 code=0 也被
+// 判成失败。
+func (c config) postFull(ctx context.Context, path string, query map[string]string, payload, out any) error {
+	return c.apiWith(ctx, notify.DoJSONFull, "POST", path, query, payload, out)
 }
 
 type spaceItem struct {
@@ -324,7 +338,7 @@ func (c config) writeBlocks(ctx context.Context, documentID string, blocks []map
 			end = len(blocks)
 		}
 		body := map[string]any{"index": -1, "children": blocks[start:end]}
-		if err := c.post(ctx, path, map[string]string{"document_revision_id": "-1"}, body, nil); err != nil {
+		if err := c.postFull(ctx, path, map[string]string{"document_revision_id": "-1"}, body, nil); err != nil {
 			return fmt.Errorf("写入文档内容失败: %w", err)
 		}
 	}
@@ -346,6 +360,12 @@ func grantEdit(ctx context.Context, c config, nodeToken, objToken, openID string
 	// 两个目标都失败时重试一次 wiki 目标拿原始错误。
 	q := map[string]string{"type": "wiki", "need_notification": "false"}
 	return c.post(ctx, "/open-apis/drive/v1/permissions/"+url.PathEscape(nodeToken)+"/members", q, body, nil)
+}
+
+// trashDoc 把刚创建、尚未发布成功的文档打进回收站（尽力而为，失败不掩盖
+// 原始错误）。wiki 空壳节点没有删除 API，但底层文档进回收站后壳就无害了。
+func (c config) trashDoc(ctx context.Context, objToken string) {
+	_ = c.api(ctx, "DELETE", "/open-apis/drive/v1/files/"+url.PathEscape(objToken), map[string]string{"type": "docx"}, nil, nil)
 }
 
 func oneline(b []byte) string {
