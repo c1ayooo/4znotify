@@ -154,3 +154,70 @@ func TestEngineDisabledGlobalSwitch(t *testing.T) {
 		t.Fatal("全局开关关闭时不应投递")
 	}
 }
+
+// TestSinkRecordsTransitions 锁住持久化挂点的语义：fan-out 落 pending、
+// 成功落 sent、手动重试落复位后的 pending——宿主按这些变化折叠出最终状态。
+// 投递历史曾是纯内存态，重启即清空，操作员看到的历史是断的；落库是宿主
+// 侧（4zrcin deliveryLog）按本契约实现的。
+func TestSinkRecordsTransitions(t *testing.T) {
+	var got []Delivery
+	st, err := OpenStore(filepath.Join(t.TempDir(), "notify.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// fan-out 只对启用通道产出投递记录；地址指向必拒端口，发送失败属于
+	// 该记录自己的状态变化，不影响「先 pending、后 sent」的断言。
+	if err := st.Save(File{Enabled: true, DigestMinutes: 30, Channels: []ChannelConfig{{
+		ID: "c1", Name: "测试通道", Kind: KindWebhook, Enabled: true,
+		Config: map[string]any{"url": "http://127.0.0.1:1/hook"}, Mode: ModeRealtime,
+	}}}); err != nil {
+		t.Fatal(err)
+	}
+	e := NewEngine(st, func(string) string { return "" }, nil)
+	e.Sink = sinkFunc(func(d Delivery) { got = append(got, d) })
+	e.Emit(EventVulnRecorded, "42", "p1", "标题", "摘要", "high")
+	e.step(time.Now())
+	if len(got) == 0 || got[0].State != StatePending {
+		t.Fatalf("fan-out 应先落一条 pending，得到 %v", got)
+	}
+	id := got[0].ID
+	e.finish(id, nil, 1, time.Now())
+	if last := got[len(got)-1]; last.ID != id || last.State != StateSent {
+		t.Fatalf("成功后应落 sent，得到 %v", last)
+	}
+	if e.Retry(id) {
+		t.Fatal("sent 不可重试")
+	}
+
+	// 永久失败 → failed → 手动重试应复位成 pending 并落一条状态。
+	e.Emit(EventVulnRecorded, "43", "p1", "标题2", "摘要", "high")
+	e.step(time.Now())
+	id2 := ""
+	for _, d := range got {
+		if d.Title == "标题2" {
+			id2 = d.ID
+		}
+	}
+	e.finish(id2, Permanent(errString2("配置错误")), 0, time.Now())
+	if last := got[len(got)-1]; last.ID != id2 || last.State != StateFailed {
+		t.Fatalf("永久失败应落 failed，得到 %v", last)
+	}
+	n := len(got)
+	if !e.Retry(id2) {
+		t.Fatal("failed 应可重试")
+	}
+	if last := got[len(got)-1]; last.ID != id2 || last.State != StatePending || last.Attempts != 0 {
+		t.Fatalf("重试应落复位后的 pending，得到 %v", last)
+	}
+	if len(got) != n+1 {
+		t.Fatalf("重试应恰好多落一条，得到 %d -> %d", n, len(got))
+	}
+}
+
+type errString2 string
+
+func (e errString2) Error() string { return string(e) }
+
+type sinkFunc func(d Delivery)
+
+func (f sinkFunc) Record(d Delivery) { f(d) }

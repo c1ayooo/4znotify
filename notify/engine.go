@@ -48,10 +48,20 @@ type Delivery struct {
 	snapshot Snapshot
 }
 
+// DeliverySink 接收投递记录的每次状态变化（创建 pending、每次 finish 的
+// 结果、手动重试复位）。宿主决定落盘形态与保留策略；nil 时不落，引擎内存
+// 态语义不变。Record 必须快速返回且**不得回调引擎**（调用点在引擎锁内）。
+type DeliverySink interface {
+	Record(d Delivery)
+}
+
 // Engine 是投递引擎：消费 Emit 的事件，按通道勾选的内容 fan-out 成投递记录，
 // 再按模式（realtime/digest）与限流节奏发送。单 goroutine 驱动。
 type Engine struct {
 	store *Store
+	// Sink 是投递历史的持久化挂点。引擎内存态只为当前进程的调度服务
+	// （队列、退避、限流时刻表），历史的真值归宿主管。
+	Sink DeliverySink
 	// names 把 projectID 翻译成展示名；links 把事件翻译成详情回链。
 	// 两者由 hub 注入，本包不认识项目存储与前端路由。
 	names func(projectID string) string
@@ -128,6 +138,7 @@ func (e *Engine) Retry(id string) bool {
 			d.Attempts = 0
 			d.LastError = ""
 			d.UpdatedAt = time.Now()
+			e.recordSync(*d)
 			return true
 		}
 	}
@@ -220,10 +231,23 @@ func (e *Engine) fanOut(now time.Time) {
 		return
 	}
 	e.mu.Lock()
-	defer e.mu.Unlock()
 	e.deliveries = append(e.deliveries, fresh...)
 	if len(e.deliveries) > maxDeliveries {
 		e.deliveries = e.deliveries[len(e.deliveries)-maxDeliveries:]
+	}
+	e.mu.Unlock()
+	if e.Sink != nil {
+		for _, d := range fresh {
+			e.Sink.Record(d)
+		}
+	}
+}
+
+// recordSync 在已持有引擎锁的路径（finish/Retry）里落一条状态变化。
+// Sink 契约要求不得回调引擎，所以允许在锁内调用。
+func (e *Engine) recordSync(d Delivery) {
+	if e.Sink != nil {
+		e.Sink.Record(d)
 	}
 }
 
@@ -354,6 +378,7 @@ func (e *Engine) finish(id string, err error, kept int, now time.Time) {
 				d.State = StatePending
 				e.nextAt[id] = now.Add(attemptDelays[d.Attempts-1])
 			}
+			e.recordSync(*d)
 			return
 		}
 		if kept <= 0 {
@@ -362,6 +387,7 @@ func (e *Engine) finish(id string, err error, kept int, now time.Time) {
 		d.State = StateSent
 		d.LastError = ""
 		delete(e.nextAt, id)
+		e.recordSync(*d)
 		return
 	}
 }
