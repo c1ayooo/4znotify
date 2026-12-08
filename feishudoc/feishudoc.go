@@ -492,7 +492,14 @@ func inlineElements(s string) []any {
 			}
 			flush()
 			text, link := s[i+1:i+j], s[i+j+2:i+j+2+k]
-			out = append(out, run(text, map[string]any{"link": map[string]any{"url": link}}))
+			// 飞书的 link.url 只收绝对 http(s) 地址，塞相对路径整个文档
+			// 被拒（1770006 schema mismatch）。报告里的证据相对链接在 wiki
+			// 里本来也点不开，降级成纯文本，一字不丢。
+			style := map[string]any{}
+			if strings.HasPrefix(link, "http://") || strings.HasPrefix(link, "https://") {
+				style["link"] = map[string]any{"url": link}
+			}
+			out = append(out, run(text, style))
 			i += j + 2 + k + 1
 		default:
 			buf.WriteByte(s[i])
