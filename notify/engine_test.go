@@ -57,6 +57,13 @@ func (b *syncBuffer) Len() int {
 	return len(b.data)
 }
 
+// msg 返回第 i 条收到的请求体（按发送序），供逐条断言载荷形状。
+func (b *syncBuffer) msg(i int) map[string]any {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.data[i]
+}
+
 func TestEngineFanOutRespectsEventSelection(t *testing.T) {
 	e, buf := engineFixture(t, []string{EventVulnRecorded}, "")
 	now := time.Now()
@@ -211,6 +218,108 @@ func TestSinkRecordsTransitions(t *testing.T) {
 	}
 	if len(got) != n+1 {
 		t.Fatalf("重试应恰好多落一条，得到 %d -> %d", n, len(got))
+	}
+}
+
+// digestFixture 起一个假接收端与临时配置，通道固定为汇总模式。
+func digestFixture(t *testing.T, events []string) (*Engine, *syncBuffer) {
+	t.Helper()
+	buf := &syncBuffer{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		buf.Append(raw)
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	}))
+	t.Cleanup(srv.Close)
+	st, err := OpenStore(filepath.Join(t.TempDir(), "notify.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.Save(File{
+		Enabled:       true,
+		DigestMinutes: 30,
+		Channels: []ChannelConfig{{
+			ID: "d1", Name: "汇总通道", Kind: KindWebhook, Enabled: true,
+			Config: map[string]any{"url": srv.URL},
+			Events: events, Mode: ModeDigest,
+		}},
+	})
+	return NewEngine(st, nil, nil), buf
+}
+
+// TestEngineDigestImmediateEventBypassesWindow 锁住即时事件语义：汇总通道上
+// model_fault_pause 不等汇总窗口、以单条非汇总消息即发；同一通道上其余事件
+// 仍按周期攒批，且窗口从普通记录自身创建时刻起算，不被即时事件干扰。
+func TestEngineDigestImmediateEventBypassesWindow(t *testing.T) {
+	e, buf := digestFixture(t, nil)
+	now := time.Now()
+	e.Emit(EventVulnRecorded, "1", "p1", "漏洞", "", "high")
+	e.Emit(EventModelFaultPause, "2", "p1", "项目p1 模型异常暂停", "入口与恢复建议", "")
+	e.step(now)
+
+	if buf.Len() != 1 {
+		t.Fatalf("汇总通道上即时事件应立刻发出 1 条，得到 %d", buf.Len())
+	}
+	m := buf.msg(0)
+	if v, ok := m["batch"].(bool); ok && v {
+		t.Fatal("即时事件应以单条（非汇总）消息发出")
+	}
+	items, ok := m["items"].([]any)
+	if !ok || len(items) != 1 {
+		t.Fatalf("即时消息应恰好含 1 条条目，得到 %v", m["items"])
+	}
+	first, _ := items[0].(map[string]any)
+	if first["kind"] != EventModelFaultPause {
+		t.Fatalf("即时消息应为 model_fault_pause，得到 %v", first["kind"])
+	}
+	for _, d := range e.Deliveries() {
+		if d.EventKind == EventVulnRecorded && d.State != StatePending {
+			t.Fatalf("其余事件应保持 pending 等窗口，得到 %s", d.State)
+		}
+		if d.EventKind == EventModelFaultPause && d.State != StateSent {
+			t.Fatalf("即时事件应已 sent，得到 %s", d.State)
+		}
+	}
+
+	// 窗口到期：普通事件照旧合成一条汇总消息发出，只含它自己。
+	e.step(now.Add(31 * time.Minute))
+	if buf.Len() != 2 {
+		t.Fatalf("窗口到期后普通事件应再发 1 条汇总，收到总数 %d", buf.Len())
+	}
+	mm := buf.msg(1)
+	if v, ok := mm["batch"].(bool); !ok || !v {
+		t.Fatalf("普通事件应按汇总消息发出，得到 batch=%v", mm["batch"])
+	}
+	if n := len(mm["items"].([]any)); n != 1 {
+		t.Fatalf("汇总消息应只含积压的 1 条普通事件，得到 %d", n)
+	}
+	for _, d := range e.Deliveries() {
+		if d.State != StateSent {
+			t.Fatalf("窗口到期后所有投递都应 sent，得到 %s (%s)", d.State, d.EventKind)
+		}
+	}
+}
+
+// TestEngineDigestImmediateEventNotSubscribed 锁住边界：未勾选 model_fault_pause
+// 的汇总通道对这类事件视而不见——不产生投递记录、不提前触发发送，
+// 其余事件的攒批节奏与从前完全一致。
+func TestEngineDigestImmediateEventNotSubscribed(t *testing.T) {
+	e, buf := digestFixture(t, []string{EventVulnRecorded})
+	now := time.Now()
+	e.Emit(EventVulnRecorded, "1", "p1", "漏洞", "", "high")
+	e.Emit(EventModelFaultPause, "2", "p1", "项目p1 模型异常暂停", "", "")
+	e.step(now)
+	if buf.Len() != 0 {
+		t.Fatalf("未勾选即时事件的汇总通道在窗口内不应有任何发送，得到 %d", buf.Len())
+	}
+	e.step(now.Add(31 * time.Minute))
+	if buf.Len() != 1 {
+		t.Fatalf("窗口到期后应照常发出 1 条汇总，得到 %d", buf.Len())
+	}
+	for _, d := range e.Deliveries() {
+		if d.EventKind == EventModelFaultPause {
+			t.Fatal("未勾选该事件的通道不应产生投递记录")
+		}
 	}
 }
 

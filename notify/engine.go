@@ -26,6 +26,15 @@ const realtimeBatchPerTick = 5
 // attemptDelays 是瞬时失败的退避序列；耗尽（3 次）即标 failed。
 var attemptDelays = []time.Duration{time.Second, 5 * time.Second, 30 * time.Second}
 
+// immediateEvents 是「即时事件」集合：这些事件在汇总（digest）通道上也绕过
+// 汇总窗口、单条即发——模型异常暂停意味着宿主已经停住，等一个汇总周期再报，
+// 操作员面对的就是一段无人推进的静默。判定只发生在 fan-out（投递展开）层：
+// 逐条事件 × 通道时查一次集合，把结果记进投递记录；投递阶段只认记录标志，
+// 不再回查事件类型，普通事件的攒批路径不感知这个集合。
+var immediateEvents = map[string]bool{
+	EventModelFaultPause: true,
+}
+
 // Delivery 是一次「事件 × 通道」的投递记录。
 type Delivery struct {
 	ID          string    `json:"id"`
@@ -46,6 +55,9 @@ type Delivery struct {
 
 	// snapshot 不参与 JSON 序列化，仅供引擎渲染 Item。
 	snapshot Snapshot
+	// immediate 是 fan-out 时的判定结果：事件属于即时事件集合且通道为汇总
+	// 模式。投递阶段据此让这条记录绕过汇总窗口单条即发。
+	immediate bool
 }
 
 // DeliverySink 接收投递记录的每次状态变化（创建 pending、每次 finish 的
@@ -223,7 +235,8 @@ func (e *Engine) fanOut(now time.Time) {
 				EventKind: s.Kind, EventLabel: EventLabel(s.Kind),
 				Title: s.Title, Project: e.names(s.ProjectID), Severity: s.Severity,
 				State: StatePending, CreatedAt: now, UpdatedAt: now,
-				snapshot: s,
+				snapshot:  s,
+				immediate: c.Mode == ModeDigest && immediateEvents[s.Kind],
 			})
 		}
 	}
@@ -251,8 +264,10 @@ func (e *Engine) recordSync(d Delivery) {
 	}
 }
 
-// deliver 按通道投递到期的记录。realtime 逐条发；digest 等最老记录攒够周期后
-// 合成一条。每通道每轮先取令牌，限流时不投（记录留在队列里，下轮再试）。
+// deliver 按通道投递到期的记录。realtime 逐条发；digest 等最老普通记录攒够
+// 周期后合成一条，展开层标记为即时的记录不进窗口、单条先发。每通道每轮先取
+// 令牌，限流时不投（记录留在队列里，下轮再试）——即时事件同样守通道限流，
+// 这是操作员对整条通道的保护，不因事件紧急而绕开。
 func (e *Engine) deliver(now time.Time) {
 	cfg := e.store.View()
 	if !cfg.Enabled {
@@ -268,11 +283,31 @@ func (e *Engine) deliver(now time.Time) {
 			continue
 		}
 		if c.Mode == ModeDigest {
-			oldest := due[0].CreatedAt
+			// 展开层已逐条判定是否绕过汇总窗口：即时记录单条先发，其余事件
+			// 照旧攒批——窗口仍从最老一条普通记录起算，不被即时事件干扰。
+			var flash, batch []Delivery
+			for _, d := range due {
+				if d.immediate {
+					flash = append(flash, d)
+				} else {
+					batch = append(batch, d)
+				}
+			}
+			n := len(flash)
+			if n > realtimeBatchPerTick {
+				n = realtimeBatchPerTick
+			}
+			for _, d := range flash[:n] {
+				e.sendOne(ch, c, d, cfg, now)
+			}
+			if len(batch) == 0 {
+				continue
+			}
+			oldest := batch[0].CreatedAt
 			if now.Sub(oldest) < time.Duration(cfg.DigestMinutes)*time.Minute {
 				continue
 			}
-			e.sendBatch(ch, c, due, cfg, now)
+			e.sendBatch(ch, c, batch, cfg, now)
 			continue
 		}
 		n := len(due)

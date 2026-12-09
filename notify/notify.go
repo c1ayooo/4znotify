@@ -1,5 +1,8 @@
 // Package notify 实现 IM / 邮件通知的渠道适配层。
 //
+// 本包 2026-12 从 4zrcin 的 internal/notify 抽出；导出符号与 ARTEX-Pro 的 notify 包
+// 大面积重合，应为同源。许可与来源见仓根 NOTICE。
+//
 // 分层：本包是**叶子包**，只依赖标准库。它不认识数据库、不认识 server。渠道配置
 // 以 map[string]any 传入（对应 notify.json 里 Channel.Config 的 JSON 对象），
 // 待推送内容以 Message 传入。这样拆开的好处是：签名计算、UTF-8 截断、过滤匹配这些
@@ -37,6 +40,7 @@ const (
 	EventNodeDegraded      = "node_degraded"      // 节点资源/健康降级（每周期去重）
 	EventNodeHealthy       = "node_healthy"       // 节点从降级/异常恢复
 	EventProjectCompleted  = "project_completed"  // 项目全部目标达成，自动暂停
+	EventModelFaultPause   = "model_fault_pause"  // 模型服务异常导致项目自动暂停（汇总通道也即时发送）
 )
 
 // eventLabels 是事件类型的中文名，经 /api/notify/meta 下发，前端勾选列表据此渲染。
@@ -55,6 +59,7 @@ var eventLabels = map[string]string{
 	EventNodeDegraded:      "节点降级",
 	EventNodeHealthy:       "节点恢复",
 	EventProjectCompleted:  "目标达成",
+	EventModelFaultPause:   "模型异常暂停",
 }
 
 // EventLabel 返回事件类型的中文名；未知类型原样回显，不臆造。
@@ -139,6 +144,7 @@ func EventKinds() []string {
 		EventNodeDegraded,
 		EventNodeHealthy,
 		EventProjectCompleted,
+		EventModelFaultPause,
 	}
 }
 

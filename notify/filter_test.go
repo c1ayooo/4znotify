@@ -2,6 +2,7 @@ package notify
 
 import (
 	"encoding/json"
+	"slices"
 	"testing"
 )
 
@@ -97,5 +98,23 @@ func TestEventMetadata(t *testing.T) {
 	}
 	if EventLabel("nope") != "nope" {
 		t.Fatal("未知事件类型应原样回显")
+	}
+}
+
+// model_fault_pause 必须完整注册：入白名单（ValidEvent 靠 eventLabels）、
+// 中文标签正确、出现在 UI 勾选列表（EventKinds）里——漏掉任何一处，
+// 通道配置保存或界面勾选都会静默看不到这个事件。
+func TestModelFaultPauseEventRegistered(t *testing.T) {
+	if !ValidEvent(EventModelFaultPause) {
+		t.Fatal("model_fault_pause 应是合法事件类型")
+	}
+	if !ValidEvents([]string{EventModelFaultPause}) {
+		t.Fatal("model_fault_pause 应能通过勾选列表校验")
+	}
+	if got := EventLabel(EventModelFaultPause); got != "模型异常暂停" {
+		t.Fatalf("标签应为「模型异常暂停」，得到 %q", got)
+	}
+	if !slices.Contains(EventKinds(), EventModelFaultPause) {
+		t.Fatal("EventKinds 应包含 model_fault_pause，否则勾选列表看不到它")
 	}
 }
