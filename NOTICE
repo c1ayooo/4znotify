@@ -1,0 +1,15 @@
+4znotify 许可与来源声明
+
+本仓以 GNU Affero General Public License v3.0 发布，全文见 LICENSE。
+
+来源
+----
+本仓 2026-12 从 4zrcin 仓抽出（`internal/notify`、`internal/feishudoc` 与
+`cmd/zrcin/feishu_report.go` 的通用部分），继承 4zrcin 的许可。
+4zrcin 的 `internal/notify` 与 ARTEX-Pro（https://github.com/wpsec/ARTEX-Pro，
+原作者 Autumn-27，衍生维护 wpsec，AGPL-3.0）的 `notify` 包导出符号与测试名
+大面积重合，应为同源；本仓 `notify` 包据此视为 ARTEX-Pro 的衍生作品。
+
+第三方依赖
+----------
+依赖保留各自的许可与版权声明，见 go.mod 与 go.sum。
