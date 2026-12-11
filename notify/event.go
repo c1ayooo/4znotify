@@ -21,6 +21,17 @@ type Snapshot struct {
 	Severity string `json:"severity,omitempty"`
 	// Summary 是可读的补充说明，可为空。
 	Summary string `json:"summary,omitempty"`
+	// Details 是事件附带的结构化字段（如仓库、路径、命中片段）。通道可按 key
+	// 选择只带其中一部分；本包不认识具体含义，渲染时原样按「标签：值」输出。
+	Details []Detail `json:"details,omitempty"`
+}
+
+// Detail 是一条事件附带的结构化字段。Key 供通道选择，Label 是展示名；
+// Value 原样保存事发当时的值，渲染前统一单行化与截断。
+type Detail struct {
+	Key   string `json:"key"`
+	Label string `json:"label"`
+	Value string `json:"value"`
 }
 
 // Item 是一条待推送的通知条目，供渠道渲染。

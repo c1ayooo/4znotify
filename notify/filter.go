@@ -18,6 +18,9 @@ type Filter struct {
 	// MinSeverity 是最低级别门槛（low/medium/high/critical），空=不设门槛。
 	// 只对携带级别的事件（vuln_recorded）生效；无级别事件一律放行。
 	MinSeverity string `json:"min_severity"`
+	// Details 是通道选择携带的结构化字段 key；空=全部带上。
+	// 非空时只保留命中的 key，未知 key 在投递时直接跳过。
+	Details []string `json:"details,omitempty"`
 }
 
 // ParseFilter 解析通道过滤配置。

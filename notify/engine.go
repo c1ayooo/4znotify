@@ -2,6 +2,7 @@ package notify
 
 import (
 	"context"
+	"strings"
 	"sync"
 	"time"
 )
@@ -55,6 +56,9 @@ type Delivery struct {
 
 	// snapshot 不参与 JSON 序列化，仅供引擎渲染 Item。
 	snapshot Snapshot
+	// details 是已经按通道勾选过滤过的结构化字段，同样不参与 JSON 序列化。
+	// 在 fan-out 时定格，投递阶段（含汇总）只按这份集合渲染。
+	details []Detail
 	// immediate 是 fan-out 时的判定结果：事件属于即时事件集合且通道为汇总
 	// 模式。投递阶段据此让这条记录绕过汇总窗口单条即发。
 	immediate bool
@@ -107,8 +111,22 @@ func NewEngine(store *Store, names func(string) string, links func(Snapshot) str
 // Emit 记录一条待通知事件。**盲插**：不做任何过滤匹配——过滤发生在 fan-out，
 // 这样事件写入端不依赖通道配置的存在与正确性。任何地方都可以放心调用。
 func (e *Engine) Emit(kind, ref, projectID, title, summary, severity string) {
-	if !ValidEvent(kind) {
+	e.EmitSnapshot(Snapshot{
+		Kind: kind, RefID: ref, ProjectID: projectID,
+		Title: title, Summary: summary, Severity: severity,
+	})
+}
+
+// EmitSnapshot 记录一条完整快照（可携带 Details）。供宿主发送带结构化字段的
+// 事件；仍然要求事件类型合法，非法类型静默丢弃，与 Emit 一致。
+func (e *Engine) EmitSnapshot(s Snapshot) {
+	if !ValidEvent(s.Kind) {
 		return
+	}
+	// 事件在队列里异步等待 fan-out；复制 Details，避免调用方复用切片后
+	// 通知内容在投递前被悄悄改写。
+	if len(s.Details) > 0 {
+		s.Details = append([]Detail(nil), s.Details...)
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -116,10 +134,7 @@ func (e *Engine) Emit(kind, ref, projectID, title, summary, severity string) {
 		e.events = e.events[1:]
 		e.dropped++
 	}
-	e.events = append(e.events, Snapshot{
-		Kind: kind, RefID: ref, ProjectID: projectID,
-		Title: title, Summary: summary, Severity: severity,
-	})
+	e.events = append(e.events, s)
 }
 
 // DroppedEvents 返回因队列满而丢弃的事件数（运维观察用）。
@@ -236,6 +251,7 @@ func (e *Engine) fanOut(now time.Time) {
 				Title: s.Title, Project: e.names(s.ProjectID), Severity: s.Severity,
 				State: StatePending, CreatedAt: now, UpdatedAt: now,
 				snapshot:  s,
+				details:   selectDetails(c.Filter().Details, s.Details),
 				immediate: c.Mode == ModeDigest && immediateEvents[s.Kind],
 			})
 		}
@@ -433,8 +449,66 @@ func (e *Engine) itemFor(d Delivery) Item {
 		Kind: d.EventKind, KindLabel: d.EventLabel,
 		RefID: d.snapshot.RefID, Project: d.Project,
 		Name: d.Title, Severity: d.Severity,
-		Summary: d.snapshot.Summary, DetailURL: e.links(d.snapshot),
+		Summary: appendDetails(d.snapshot.Summary, d.details), DetailURL: e.links(d.snapshot),
 	}
+}
+
+// detailsBlockMaxBytes 是一整段结构化字段的上限；超出后不再追加，避免详情
+// 把通知正文撑爆（各渠道还有自己的正文上限）。
+const detailsBlockMaxBytes = 2000
+
+// detailValueMaxBytes 是单个字段值的字节上限。
+const detailValueMaxBytes = 300
+
+// selectDetails 按通道勾选把事件携带的 details 收窄成实际投递的集合。
+// 通道未勾选（空）表示全部带上；非空时只保留命中的 key，未知 key 自然跳过
+// ——这里不报错，保存时的合法性由宿主校验。
+func selectDetails(selected []string, all []Detail) []Detail {
+	if len(selected) == 0 {
+		return all
+	}
+	want := make(map[string]struct{}, len(selected))
+	for _, k := range selected {
+		want[k] = struct{}{}
+	}
+	var out []Detail
+	for _, d := range all {
+		if _, ok := want[d.Key]; ok {
+			out = append(out, d)
+		}
+	}
+	return out
+}
+
+// appendDetails 把结构化字段按「标签：值」逐行追加到摘要之后。每个值先压成
+// 单行再截断到 300 字节；整段超过 2000 字节即停止追加，保留已写入的部分。
+func appendDetails(summary string, details []Detail) string {
+	if len(details) == 0 {
+		return summary
+	}
+	var b strings.Builder
+	b.WriteString(summary)
+	used := 0
+	for _, d := range details {
+		label := d.Label
+		if label == "" {
+			label = d.Key
+		}
+		line := label + "：" + TruncateBytes(OneLine(d.Value, 0), detailValueMaxBytes)
+		sep := 0
+		if b.Len() > 0 {
+			sep = 1 // 换行分隔，摘要为空时首行不加前导换行
+		}
+		if used+sep+len(line) > detailsBlockMaxBytes {
+			break
+		}
+		if sep == 1 {
+			b.WriteByte('\n')
+		}
+		b.WriteString(line)
+		used += sep + len(line)
+	}
+	return b.String()
 }
 
 // Stats 返回引擎概况，供 /api/notify/meta 展示。

@@ -101,6 +101,20 @@ func TestEventMetadata(t *testing.T) {
 	}
 }
 
+// github_finding 必须完整注册：合法事件、中文标签与 UI 勾选列表都要就位，
+// 否则通道配置保存或界面勾选会静默看不到这个事件。
+func TestGitHubFindingEventRegistered(t *testing.T) {
+	if !ValidEvent(EventGitHubFinding) || !ValidEvents([]string{EventGitHubFinding}) {
+		t.Fatal("github_finding 应是合法事件类型")
+	}
+	if got := EventLabel(EventGitHubFinding); got != "GitHub 敏感信息" {
+		t.Fatalf("标签应为「GitHub 敏感信息」，得到 %q", got)
+	}
+	if !slices.Contains(EventKinds(), EventGitHubFinding) {
+		t.Fatal("EventKinds 应包含 github_finding，否则勾选列表看不到它")
+	}
+}
+
 // model_fault_pause 必须完整注册：入白名单（ValidEvent 靠 eventLabels）、
 // 中文标签正确、出现在 UI 勾选列表（EventKinds）里——漏掉任何一处，
 // 通道配置保存或界面勾选都会静默看不到这个事件。

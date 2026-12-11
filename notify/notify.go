@@ -27,6 +27,7 @@ const (
 // 事件类型，对应 Snapshot.Kind，也是每个通道独立勾选的通知内容类型。
 const (
 	EventVulnRecorded      = "vuln_recorded"      // 漏洞入库（可叠加 min_severity 门槛）
+	EventGitHubFinding     = "github_finding"     // GitHub 敏感信息（携带 severity）
 	EventIntentFailed      = "intent_failed"      // 意图失败 / 复核失败
 	EventRunFailed         = "run_failed"         // Run 失败 / watchdog 终止
 	EventModelStall        = "model_stall"        // 模型停摆 / 决策轮超时
@@ -46,6 +47,7 @@ const (
 // eventLabels 是事件类型的中文名，经 /api/notify/meta 下发，前端勾选列表据此渲染。
 var eventLabels = map[string]string{
 	EventVulnRecorded:      "漏洞入库",
+	EventGitHubFinding:     "GitHub 敏感信息",
 	EventIntentFailed:      "意图失败",
 	EventRunFailed:         "运行失败",
 	EventModelStall:        "模型停摆",
@@ -131,6 +133,7 @@ func AtLeast(severity, min string) bool {
 func EventKinds() []string {
 	return []string{
 		EventVulnRecorded,
+		EventGitHubFinding,
 		EventIntentFailed,
 		EventRunFailed,
 		EventModelStall,

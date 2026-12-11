@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -330,3 +331,156 @@ func (e errString2) Error() string { return string(e) }
 type sinkFunc func(d Delivery)
 
 func (f sinkFunc) Record(d Delivery) { f(d) }
+
+// detailsFixture 起一个假接收端，通道的 details 选择与投递模式按用例配置。
+func detailsFixture(t *testing.T, details []string, mode string) (*Engine, *syncBuffer) {
+	t.Helper()
+	buf := &syncBuffer{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		buf.Append(raw)
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	}))
+	t.Cleanup(srv.Close)
+	st, err := OpenStore(filepath.Join(t.TempDir(), "notify.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Save(File{
+		Enabled: true, DigestMinutes: 30,
+		Channels: []ChannelConfig{{
+			ID: "c1", Name: "测试通道", Kind: KindWebhook, Enabled: true,
+			Config: map[string]any{"url": srv.URL}, Details: details, Mode: mode,
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return NewEngine(st, nil, nil), buf
+}
+
+// findingSnapshot 构造一条带结构化字段的 github_finding 事件。
+func findingSnapshot() Snapshot {
+	return Snapshot{
+		Kind: EventGitHubFinding, RefID: "f1", Title: "GitHub 敏感信息",
+		Severity: "high",
+		Details: []Detail{
+			{Key: "repo", Label: "仓库", Value: "acme/repo"},
+			{Key: "path", Label: "路径", Value: "src/config.go"},
+			{Key: "snippet", Label: "命中片段", Value: "AKIA...\nsecond line"},
+		},
+	}
+}
+
+// firstItemSummary 取第 i 条请求体里第一条条目的 summary（默认模板会输出它）。
+func firstItemSummary(t *testing.T, b *syncBuffer, i int) string {
+	t.Helper()
+	items, ok := b.msg(i)["items"].([]any)
+	if !ok || len(items) == 0 {
+		t.Fatalf("消息里没有 items：%v", b.msg(i))
+	}
+	first, _ := items[0].(map[string]any)
+	s, _ := first["summary"].(string)
+	return s
+}
+
+// TestDetailsAllWhenChannelEmpty 锁住默认语义：通道 details 为空=全部带上。
+func TestDetailsAllWhenChannelEmpty(t *testing.T) {
+	e, buf := detailsFixture(t, nil, ModeRealtime)
+	e.EmitSnapshot(findingSnapshot())
+	e.step(time.Now())
+	if buf.Len() != 1 {
+		t.Fatalf("应投递 1 条，得到 %d", buf.Len())
+	}
+	s := firstItemSummary(t, buf, 0)
+	for _, want := range []string{"仓库：acme/repo", "路径：src/config.go", "命中片段：AKIA... second line"} {
+		if !strings.Contains(s, want) {
+			t.Fatalf("摘要应含 %q，得到 %q", want, s)
+		}
+	}
+}
+
+// TestDetailsSubset 锁住子集语义：只带勾选的 key。
+func TestDetailsSubset(t *testing.T) {
+	e, buf := detailsFixture(t, []string{"repo"}, ModeRealtime)
+	e.EmitSnapshot(findingSnapshot())
+	e.step(time.Now())
+	if buf.Len() != 1 {
+		t.Fatalf("应投递 1 条，得到 %d", buf.Len())
+	}
+	s := firstItemSummary(t, buf, 0)
+	if !strings.Contains(s, "仓库：acme/repo") {
+		t.Fatalf("应带勾选的 repo，得到 %q", s)
+	}
+	if strings.Contains(s, "路径：") {
+		t.Fatalf("未勾选的 path 不应出现，得到 %q", s)
+	}
+}
+
+// TestDetailsUnknownKeySkipped 锁住宽容语义：未知 key 在投递时直接跳过，
+// 不产生错误、不影响其余字段与投递本身。
+func TestDetailsUnknownKeySkipped(t *testing.T) {
+	e, buf := detailsFixture(t, []string{"repo", "bogus"}, ModeRealtime)
+	e.EmitSnapshot(findingSnapshot())
+	e.step(time.Now())
+	if buf.Len() != 1 || len(e.Deliveries()) != 1 {
+		t.Fatalf("未知 key 不应阻断投递，得到发送 %d 条、记录 %d 条", buf.Len(), len(e.Deliveries()))
+	}
+	s := firstItemSummary(t, buf, 0)
+	if !strings.Contains(s, "仓库：acme/repo") || strings.Contains(s, "路径：") {
+		t.Fatalf("未知 key 应只被跳过，得到 %q", s)
+	}
+}
+
+// TestEmitSnapshotRejectsInvalidEvent 锁住 EmitSnapshot 仍走 ValidEvent 校验。
+func TestEmitSnapshotRejectsInvalidEvent(t *testing.T) {
+	e, buf := detailsFixture(t, nil, ModeRealtime)
+	e.EmitSnapshot(Snapshot{Kind: "nope", Title: "非法事件"})
+	e.step(time.Now())
+	if buf.Len() != 0 || len(e.Deliveries()) != 0 {
+		t.Fatalf("非法事件类型不应投递，得到发送 %d 条、记录 %d 条", buf.Len(), len(e.Deliveries()))
+	}
+}
+
+// TestDetailsSurviveDigest 锁住汇总路径：details 随条目一起进入汇总消息。
+func TestDetailsSurviveDigest(t *testing.T) {
+	e, buf := detailsFixture(t, []string{"repo"}, ModeDigest)
+	now := time.Now()
+	e.EmitSnapshot(findingSnapshot())
+	e.step(now)
+	if buf.Len() != 0 {
+		t.Fatalf("汇总窗口未到不应发送，得到 %d", buf.Len())
+	}
+	e.step(now.Add(31 * time.Minute))
+	if buf.Len() != 1 {
+		t.Fatalf("窗口到期应发 1 条汇总，得到 %d", buf.Len())
+	}
+	if v, _ := buf.msg(0)["batch"].(bool); !v {
+		t.Fatal("应为汇总消息")
+	}
+	if s := firstItemSummary(t, buf, 0); !strings.Contains(s, "仓库：acme/repo") {
+		t.Fatalf("汇总条目仍应带 details，得到 %q", s)
+	}
+}
+
+// TestAppendDetailsTruncatesAndCaps 锁住长度上限：单值 300 字节、整段 2000 字节。
+func TestAppendDetailsTruncatesAndCaps(t *testing.T) {
+	// 单值 600 字节（200 个中文），截断后应不超过 300 字节。
+	value := strings.Repeat("中", 200)
+	got := appendDetails("", []Detail{{Key: "k", Label: "片段", Value: value}})
+	if v := strings.TrimPrefix(got, "片段："); len(v) > detailValueMaxBytes {
+		t.Fatalf("单值应截断到 %d 字节，得到 %d", detailValueMaxBytes, len(v))
+	}
+
+	// 20 个 300 字节字段必然超过 2000 字节，整段应封顶。
+	var many []Detail
+	for i := 0; i < 20; i++ {
+		many = append(many, Detail{Key: "k", Label: "字段", Value: strings.Repeat("a", 300)})
+	}
+	block := appendDetails("", many)
+	if len(block) > detailsBlockMaxBytes {
+		t.Fatalf("details 整段应封顶 %d 字节，得到 %d", detailsBlockMaxBytes, len(block))
+	}
+	if block == "" {
+		t.Fatal("封顶不应退化为空，应保留能放下的部分")
+	}
+}

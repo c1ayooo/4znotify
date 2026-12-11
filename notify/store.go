@@ -29,6 +29,9 @@ type ChannelConfig struct {
 	Config  map[string]any `json:"config"`
 	// Events 是本通道勾选接收的通知内容类型；空=全部接收。
 	Events []string `json:"events"`
+	// Details 是本通道选择携带的结构化字段 key；空=全部带上。
+	// 未知 key 在投递时跳过，合法性由宿主在保存时把关。
+	Details []string `json:"details,omitempty"`
 	// MinSeverity 是最低级别门槛，仅对携带级别的事件（vuln_recorded）生效。
 	MinSeverity string    `json:"min_severity,omitempty"`
 	Mode        string    `json:"mode"`         // realtime|digest
@@ -39,7 +42,7 @@ type ChannelConfig struct {
 
 // Filter 把通道配置换算成匹配用的过滤条件。
 func (c ChannelConfig) Filter() Filter {
-	return Filter{Events: c.Events, MinSeverity: c.MinSeverity}
+	return Filter{Events: c.Events, MinSeverity: c.MinSeverity, Details: c.Details}
 }
 
 // File 是 notify.json 的落盘结构。
@@ -142,6 +145,7 @@ func cloneChannel(c ChannelConfig) ChannelConfig {
 		out.Config[k] = v
 	}
 	out.Events = append([]string(nil), c.Events...)
+	out.Details = append([]string(nil), c.Details...)
 	return out
 }
 
