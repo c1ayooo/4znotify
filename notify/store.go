@@ -51,6 +51,9 @@ type File struct {
 	BaseURL       string          `json:"base_url,omitempty"`
 	DigestMinutes int             `json:"digest_minutes"`
 	Channels      []ChannelConfig `json:"channels"`
+	// IMBot 是宿主在 notify.json 里保存的 IM 双向网关配置。模块只透传原始
+	// JSON，不解释字段；宿主按同一份 Store 读写，避免通知设置保存时把它冲掉。
+	IMBot json.RawMessage `json:"im_bot,omitempty"`
 }
 
 // Store 是 notify.json 的带锁读写器，模式与 internal/settings 的 Store 一致：
@@ -90,6 +93,7 @@ func (s *Store) View() File {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	out := s.f
+	out.IMBot = append(json.RawMessage(nil), s.f.IMBot...)
 	out.Channels = make([]ChannelConfig, len(s.f.Channels))
 	for i, c := range s.f.Channels {
 		out.Channels[i] = cloneChannel(c)
